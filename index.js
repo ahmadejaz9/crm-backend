@@ -169,5 +169,4 @@ connectDB()
   .catch((err) => {
     console.log("Error starting server:", err);
   });
-
 module.exports = app;
