@@ -1,172 +1,294 @@
+
 const express = require("express");
 const app = express();
+
 const path = require("path");
 const cors = require("cors");
 const bodyParser = require("body-parser");
-const { AppError, errorHandler } = require("./utils/errorHandling");
 const http = require("http");
-const server = http.createServer(app);
-const io = require("socket.io")(server, {
-  cors: {
-    origin: "*",
-    methods: ["GET", "POST","PUT","DELETE","OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-    credentials: true,
-    optionsSuccessStatus: 200,
-    preflightContinue: true,
-    maxAge: 600,
-    origin: "*",
-    methods: ["GET", "POST","PUT","DELETE","OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-    credentials: true,
-    optionsSuccessStatus: 200,
-    preflightContinue: true,
-  },
-});
 
-/************** Import DB Connection ****************/
-const connectDB = require("./db"); // Import the DB connection function
+const { AppError, errorHandler } = require("./utils/errorHandling");
+const connectDB = require("./db");
 const Fields = require("./models/FieldsSchema");
 
-/************** Middlewares ****************/
-app.use(express.static(path.resolve("./public")));
-app.set("views", path.join(__dirname, "views"));
-app.set("view engine", "ejs");
-app.use(express.json({ limit: "10kb" }));
-app.use(bodyParser.urlencoded({ extended: true }));
-app.use(express.static("public"));
+// HTTP server
+const server = http.createServer(app);
 
-
+// Allowed frontend origins
 const allowedOrigins = [
-  "https://staging-zolara-crm-frontend.vercel.app",
+  "https://crm-frontend-rpx2.netlify.app/",
   "https://zolaratechnology.com",
   "http://localhost:3000",
   "http://localhost:3005",
-  "https://zolara-crm-frontend-git-master-zolara.vercel.app/",
-
+  "https://zolara-crm-frontend-git-master-zolara.vercel.app",
   process.env.BASE_URL,
-];
+]
+  .filter(Boolean)
+  .map((origin) => origin.replace(/\/+$/, ""));
 
+// CORS configuration
 const corsOptions = {
   origin: function (origin, callback) {
-    if (!origin || allowedOrigins.includes(origin)) {
-      callback(null, true);
-    } else {
-      callback(new Error("Not allowed by CORS"));
+    if (!origin || allowedOrigins.includes(origin.replace(/\/+$/, ""))) {
+      return callback(null, true);
     }
+
+    return callback(new Error("Not allowed by CORS"));
   },
   credentials: true,
-  methods: "GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS",
+  methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE", "OPTIONS"],
   optionsSuccessStatus: 200,
 };
+
+// Socket.IO
+const { Server } = require("socket.io");
+
+const io = new Server(server, {
+  cors: corsOptions,
+});
+
+// Middlewares
+app.use(express.json({ limit: "10kb" }));
+app.use(bodyParser.urlencoded({ extended: true }));
 
 app.use(cors(corsOptions));
 app.options("*", cors(corsOptions));
 
-/************** Routes ****************/
+// Static files (useful for local development)
+app.use(express.static(path.join(__dirname, "public")));
+
+// EJS configuration
+app.set("views", path.join(__dirname, "views"));
+app.set("view engine", "ejs");
+
+// Default CallType fields
+async function ensureDefaultCallTypeFields() {
+  const defaults = [
+    { type: "CallType", name: "Inbound" },
+    { type: "CallType", name: "Outbound" },
+  ];
+
+  await Promise.all(
+    defaults.map((field) =>
+      Fields.updateOne(
+        {
+          type: field.type,
+          name: field.name,
+        },
+        {
+          $setOnInsert: field,
+        },
+        {
+          upsert: true,
+        }
+      )
+    )
+  );
+}
+
+// Initialize database only once per running instance
+let dbPromise;
+
+async function initializeDatabase() {
+  if (!dbPromise) {
+    dbPromise = connectDB()
+      .then(async () => {
+        await ensureDefaultCallTypeFields();
+        console.log("MongoDB connected and default fields initialized");
+      })
+      .catch((error) => {
+        dbPromise = null;
+        console.error("Database initialization failed:", error);
+        throw error;
+      });
+  }
+
+  return dbPromise;
+}
+
+// Ensure database is ready before handling API requests
+app.use(async (req, res, next) => {
+  try {
+    await initializeDatabase();
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
+// API routes
 const routes = require("./routes/routes");
-app.use("/", routes); /*** Application Routes ***/
+
+app.use("/", routes);
 
 // Handle undefined routes
 app.use((req, res, next) => {
-  const err = new AppError(
-    `Can't find ${req.originalUrl} on this server.`,
-    404
+  next(
+    new AppError(
+      `Can't find ${req.originalUrl} on this server.`,
+      404
+    )
   );
-  next(err);
 });
 
-// Custom error handling middleware
+// Error handling middleware
 app.use(errorHandler);
+
+// Ensure database is ready before Socket.IO connections
+io.use(async (socket, next) => {
+  try {
+    await initializeDatabase();
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
 
 // Socket.IO connection handling
 io.on("connection", (socket) => {
-  console.log("Connected to socket.io");
+  console.log("Connected to Socket.IO:", socket.id);
 
+  // Setup user
   socket.on("setup", (userData) => {
-    socket.join(userData._id);
+    if (!userData || !userData._id) return;
+
+    socket.userId = String(userData._id);
+
+    socket.join(socket.userId);
     socket.emit("connected");
   });
 
+  // Join chat room
   socket.on("join chat", (room) => {
-    socket.join(room);
+    if (!room) return;
+
+    socket.join(String(room));
   });
 
-  socket.on("typing", (room) => socket.in(room).emit("typing"));
-  socket.on("stop typing", (room) => socket.in(room).emit("stop typing"));
+  // Typing events
+  socket.on("typing", (room) => {
+    if (room) {
+      socket.in(String(room)).emit("typing");
+    }
+  });
 
+  socket.on("stop typing", (room) => {
+    if (room) {
+      socket.in(String(room)).emit("stop typing");
+    }
+  });
+
+  // New message
   socket.on("new message", (newMessageReceived) => {
-    let chat = newMessageReceived.chat;
-    if (!chat.users) return console.log("chat.users not defined");
+    if (!newMessageReceived?.chat?.users) return;
+
+    const chat = newMessageReceived.chat;
 
     chat.users.forEach((user) => {
-      if (user._id === newMessageReceived.sender._id) return;
-      socket.in(user._id).emit("message received", newMessageReceived);
+      if (!user?._id) return;
+
+      if (
+        String(user._id) ===
+        String(newMessageReceived.sender?._id)
+      ) {
+        return;
+      }
+
+      socket
+        .in(String(user._id))
+        .emit("message received", newMessageReceived);
     });
   });
 
-  // New socket events for reactions, replies, and deletions
+  // Message reaction
   socket.on("message reaction", (data) => {
+    if (!data?.chat?.users || !data.reaction) return;
+
     const { chat, messageId, reaction } = data;
 
     chat.users.forEach((user) => {
-      if (user._id === reaction.user._id) return;
-      socket.in(user._id).emit("message reaction", { messageId, reaction });
+      if (!user?._id) return;
+
+      if (String(user._id) === String(reaction.user?._id)) {
+        return;
+      }
+
+      socket
+        .in(String(user._id))
+        .emit("message reaction", {
+          messageId,
+          reaction,
+        });
     });
   });
 
+  // Message reply
   socket.on("message reply", (newReply) => {
-    let chat = newReply.chat;
+    if (!newReply?.chat?.users) return;
+
+    const chat = newReply.chat;
 
     chat.users.forEach((user) => {
-      if (user._id === newReply.sender._id) return;
-      socket.in(user._id).emit("message reply", newReply);
+      if (!user?._id) return;
+
+      if (
+        String(user._id) ===
+        String(newReply.sender?._id)
+      ) {
+        return;
+      }
+
+      socket
+        .in(String(user._id))
+        .emit("message reply", newReply);
     });
   });
 
+  // Message delete
   socket.on("message delete", (data) => {
+    if (!data?.chat?.users || !data.deletedBy?._id) return;
+
     const { chat, messageId } = data;
 
     chat.users.forEach((user) => {
-      if (user._id === data.deletedBy._id) return;
-      socket.in(user._id).emit("message deleted", { messageId });
+      if (!user?._id) return;
+
+      if (
+        String(user._id) ===
+        String(data.deletedBy._id)
+      ) {
+        return;
+      }
+
+      socket
+        .in(String(user._id))
+        .emit("message deleted", { messageId });
     });
   });
 
-  socket.off("setup", () => {
-    console.log("USER DISCONNECTED");
-    socket.leave(userData._id);
+  // Disconnect
+  socket.on("disconnect", () => {
+    console.log("Socket disconnected:", socket.id);
   });
 });
 
-/*** Connect to DB and start server ***/
-async function ensureDefaultCallTypeFields() {
-  try {
-    const defaults = [
-      { type: 'CallType', name: 'Inbound' },
-      { type: 'CallType', name: 'Outbound' },
-    ];
-    await Promise.all(
-      defaults.map((f) =>
-        Fields.updateOne({ type: f.type, name: f.name }, { $setOnInsert: f }, { upsert: true })
-      )
-    );
-  } catch (err) {
-    console.error('Failed to seed CallType fields:', err.message);
-  }
-}
+// Export HTTP server for Vercel WebSocket support
+module.exports = server;
 
-connectDB()
-  .then(async () => {
-    await ensureDefaultCallTypeFields();
-    server.listen(process.env.PORT || 5000, () => {
-      console.log(
-        `Server Running on Port: http://localhost:${process.env.PORT || 5000
-        } at ${new Date().toLocaleString()}`
-      );
+// Start server only during local development
+if (require.main === module) {
+  const PORT = process.env.PORT || 5000;
+
+  initializeDatabase()
+    .then(() => {
+      server.listen(PORT, () => {
+        console.log(
+          `Server running at http://localhost:${PORT}`
+        );
+      });
+    })
+    .catch((error) => {
+      console.error("Failed to start server:", error);
+      process.exit(1);
     });
-  })
-  .catch((err) => {
-    console.log("Error starting server:", err);
-  });
-module.exports = app;
+}
